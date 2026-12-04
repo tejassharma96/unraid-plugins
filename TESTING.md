@@ -2,6 +2,19 @@
 
 The test server was a disposable x86-64 QEMU VM on a Mac, booted from the official 7.4.1 kernel and release filesystem. The release ZIP matched the published SHA-256, `3372cf69676d28c31e9e92e2d6f9ebfe51b8fdabfe23d965a059a090a516c3b7`. The VM used a virtual USB boot device, a serial console, and localhost-only port forwarding. No array was started. [Release archive](https://docs.unraid.net/unraid-os/download_list/) · [7.4.1 release notes](https://docs.unraid.net/unraid-os/release-notes/7.4.1/)
 
+## Browser management checks (2026.12.04.00000002)
+
+The guest installed the published `ssh-access.plg` (SHA-256 `bbea75c26d45d2ced12676c4c7ad470e71033be06a8ca2f347f94b1d2c8d6fdd`). A signed-in root session used the controls in **Settings → SSH Access** in Chromium 152. All ten successful saves sent a URL-encoded POST to `save.php`, received HTTP 200 with `{"saved":true}`, and reloaded the page. The older WebGUI checks below submitted authenticated HTTP requests directly.
+
+| Browser action | Observed result |
+| --- | --- |
+| Enroll a share user, add a second key, then remove the first | The page listed the keys after each save. Both keys opened fresh SSH sessions before removal. Afterward the removed key was denied and the remaining key worked. |
+| Apply **Selected commands**, then **All commands** | With only `/usr/bin/id` selected, cold sudo required a password. The user's password let `id -u` return 0 and `whoami` was denied. After switching to **All commands**, the same password authorized `whoami` as root. |
+| Save an existing and a missing dotfile | The missing name showed ⚠ as it was entered. The save succeeded, the list survived reload, and the existing file produced a backup on the boot device. |
+| Reboot with one key, full sudo and both dotfiles selected | After a normal reboot with the array stopped, the remaining key opened a new session and the user's password authorized full sudo. Both selected files contained their latest edits, including the file created after the warning. The unlisted RAM file disappeared. The WebGUI showed the saved settings and the warning cleared. |
+| Apply **Off** and clear the dotfiles list | A fresh SSH login still worked. Sudo denied the user with the correct password and the plugin's sudoers file was gone. Clearing the dotfiles list removed the flash backup and retained both live files. |
+| Submit a malformed key, remove the last key, then add two keys in one submission | The invalid submission returned HTTP 422, displayed the validation error and re-enabled the button. Removing the last key disabled key login. Pasting both public keys on separate lines restored both logins. |
+
 ## Multiple SSH keys (2026.12.04.000)
 
 Upgraded a 7.4.1 guest from a single-key enrollment with selected sudo and dotfile settings. The original key continued to work. Adding a second key through the root WebGUI preserved the other settings, and both keys opened separate SSH sessions. A batch with a malformed second line and a stale removal form were rejected. Submitting the same key with a different comment kept one entry.
