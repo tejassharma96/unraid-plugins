@@ -149,17 +149,20 @@ document.querySelectorAll('#ssh-access-enroll, .ssh-access-remove-key, #ssh-acce
     button.disabled = true;
     result.textContent = 'Saving…';
     try {
-      const body = new FormData(form);
+      const body = new URLSearchParams(new FormData(form));
       body.set('csrf_token', csrf_token);
-      const response = await fetch(form.action, {method: 'POST', body});
+      const response = await fetch(form.action, {method: 'POST', body, signal: AbortSignal.timeout(30000)});
       if (response.redirected || !response.headers.get('Content-Type')?.includes('application/json')) {
         throw new Error('Reload the page and sign in as root.');
       }
       const data = await response.json();
       if (!response.ok || !data.saved) throw new Error(data.error || 'Save failed');
+      result.textContent = 'Saved. Reloading…';
       window.location.reload();
     } catch (error) {
-      result.textContent = error.message;
+      result.textContent = error.name === 'TimeoutError'
+        ? 'No save confirmation after 30 seconds. Reload this page to check your settings before retrying.'
+        : error.message;
       button.disabled = false;
     }
   });

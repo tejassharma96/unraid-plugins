@@ -68,7 +68,7 @@ Create two share users in **Users**, set a password for each, and identify an ex
 
    Record the checksum of an existing disposable share file and the corresponding share configuration. Verify root SSH from the Mac with its original credentials.
 
-2. **Install and log in.** Follow [the installation and enrollment steps](README.md). On the Mac, start a fresh session with `ssh -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519 tejas@nas` and run these commands interactively.
+2. **Install and log in.** Follow [the installation and enrollment steps](README.md). Click **Enroll user** in the browser with the Network panel open. Verify the POST to `save.php` uses `application/x-www-form-urlencoded`, returns `{"saved":true}`, and the reloaded page lists the submitted fingerprint. On the Mac, start a fresh session with `ssh -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519 tejas@nas` and run these commands interactively.
 
    ```sh
    whoami
