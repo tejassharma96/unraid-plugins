@@ -1,0 +1,167 @@
+Menu="OtherSettings"
+Type="xmenu"
+Title="SSH Access"
+Icon="terminal"
+Tag="terminal"
+---
+<?php
+$settingsFile = '/boot/config/plugins/ssh-access/enrollment.json';
+$settingsText = is_file($settingsFile) ? file_get_contents($settingsFile) : '';
+$enrolled = $settingsText ? json_decode($settingsText,true) : null;
+$policy = $enrolled['sudo'] ?? ['mode'=>'off','commands'=>[]];
+$shareUsers = $enrolled ? [$enrolled['user']] : array_filter(array_column($users,'name'),
+    static fn($name) => $name !== 'root' && preg_match('/^[a-z_][a-z0-9_-]{0,31}$/D',$name));
+?>
+<?php if ($shareUsers): ?>
+<form id="ssh-access-enroll" action="/plugins/ssh-access/save.php" method="post">
+<input type="hidden" name="operation" value="<?=$enrolled ? 'add-keys' : 'enroll'?>">
+<input type="hidden" name="revision" value="<?=hash('sha256',$settingsText)?>">
+<?php if ($enrolled): ?>
+<p>Enrolled user <strong><?=htmlspecialchars($enrolled['user'],ENT_QUOTES)?></strong></p>
+<input type="hidden" name="user" value="<?=htmlspecialchars($enrolled['user'],ENT_QUOTES)?>">
+<?php else: ?>
+<label for="ssh-access-user">Share user</label>
+<select id="ssh-access-user" name="user" required>
+<option value="">Select a user</option>
+<?php foreach ($shareUsers as $shareUser): ?>
+<option value="<?=htmlspecialchars($shareUser,ENT_QUOTES)?>"><?=htmlspecialchars($shareUser,ENT_QUOTES)?></option>
+<?php endforeach; ?>
+</select>
+<?php endif; ?>
+<p><label for="ssh-access-key">SSH public keys, one per line</label><br>
+<textarea id="ssh-access-key" name="key" rows="3" cols="64" maxlength="131072" required spellcheck="false" placeholder="Paste the contents of your .pub file"></textarea></p>
+<button type="submit"><?=$enrolled ? 'Add keys' : 'Enroll user'?></button> <span role="status"></span>
+</form>
+<?php else: ?>
+<p>Create a share user under <a href="/Users">Users</a>, then return here to enroll them.</p>
+<?php endif; ?>
+<?php if ($enrolled): ?>
+<h3>Authorized keys</h3>
+<?php if (trim($enrolled['key']) === ''): ?>
+<p>Add a public key to enable SSH login for this user.</p>
+<?php else: ?>
+<?php foreach (explode("\n",rtrim($enrolled['key'])) as $line):
+    [$type,$blob,$comment] = array_pad(preg_split('/[ \t]+/',$line,3),3,'');
+    $fingerprint = 'SHA256:'.rtrim(base64_encode(hash('sha256',base64_decode($blob),true)),'=');
+?>
+<form class="ssh-access-remove-key" action="/plugins/ssh-access/save.php" method="post">
+<input type="hidden" name="operation" value="remove-key">
+<input type="hidden" name="revision" value="<?=hash('sha256',$settingsText)?>">
+<input type="hidden" name="fingerprint" value="<?=htmlspecialchars($fingerprint,ENT_QUOTES)?>">
+<strong><?=htmlspecialchars($comment ?: $type,ENT_QUOTES)?></strong> <code><?=htmlspecialchars($fingerprint,ENT_QUOTES)?></code>
+<button type="submit">Remove key</button> <span role="status"></span>
+</form>
+<?php endforeach; ?>
+<?php endif; ?>
+<?php
+require_once '/usr/local/lib/ssh-access/dotfile-io.php';
+$homeDir = '/home/'.$enrolled['user'];
+$availableDotfiles = [];
+if (!is_link($homeDir) && is_dir($homeDir) && (string)fileowner($homeDir) === $enrolled['uid']) {
+    foreach (scandir($homeDir) ?: [] as $filename) {
+        if (!dotfileName($filename)) continue;
+        $stat = @lstat($homeDir.'/'.$filename);
+        if (!$stat) continue;
+        $availableDotfiles[$filename] = ($stat['mode'] & 0170000) === 0100000 && (string)$stat['uid'] === $enrolled['uid']
+            && $stat['size'] <= DOTFILE_LIMIT && ($stat['mode'] & 0400);
+    }
+}
+?>
+<form id="ssh-access-dotfiles" action="/plugins/ssh-access/save.php" method="post">
+<input type="hidden" name="operation" value="dotfiles">
+<input type="hidden" name="revision" value="<?=hash('sha256',$settingsText)?>">
+<label for="ssh-access-dotnames">Persistent dotfiles</label><br>
+<textarea id="ssh-access-dotnames" name="names" rows="4" cols="52" maxlength="16384" spellcheck="false" placeholder=".bashrc"><?=htmlspecialchars(implode("\n",$enrolled['dotfiles'] ?? []),ENT_QUOTES)?></textarea>
+<p>Enter one filename per line. Selected files are copied to the boot device when saved, every minute after changes, and at normal shutdown.</p>
+<?php if (!empty($enrolled['dotfiles']) && !is_file('/run/ssh-access-dotfiles-ready')): ?>
+<p>⚠ Dotfile restore is pending. Automatic backups resume after the saved files have been restored. Use Save dotfiles to retry.</p>
+<?php endif; ?>
+<ul id="ssh-access-dot-warnings" aria-live="polite"></ul>
+<button type="submit">Save dotfiles</button> <span role="status"></span>
+</form>
+<script>
+(() => {
+  const names = document.getElementById('ssh-access-dotnames');
+  const warnings = document.getElementById('ssh-access-dot-warnings');
+  const files = <?=json_encode((object)$availableDotfiles,JSON_HEX_TAG|JSON_INVALID_UTF8_SUBSTITUTE)?>;
+  function showWarnings() {
+    warnings.replaceChildren();
+    for (const name of new Set(names.value.split('\n').map(line => line.trim()).filter(Boolean))) {
+      if (files[name] === true) continue;
+      const item = document.createElement('li');
+      item.textContent = files[name] === false
+        ? '⚠ ' + name + ' — select a user-owned, readable regular file up to 256 KiB.'
+        : '⚠ ' + name + ' — missing. It will be saved once you create it.';
+      warnings.appendChild(item);
+    }
+  }
+  names.addEventListener('input', showWarnings);
+  showWarnings();
+})();
+</script>
+<form id="ssh-access-sudo" action="/plugins/ssh-access/save.php" method="post">
+<input type="hidden" name="operation" value="sudo">
+<input type="hidden" name="revision" value="<?=hash('sha256',$settingsText)?>">
+<label for="ssh-access-mode">Sudo access</label>
+<select id="ssh-access-mode" name="mode">
+<?php foreach (['off'=>'Off','selected'=>'Selected commands','all'=>'All commands'] as $value=>$label): ?>
+<option value="<?=$value?>" <?=$policy['mode'] === $value ? 'selected' : ''?>><?=$label?></option>
+<?php endforeach; ?>
+</select>
+<p id="ssh-access-commands" hidden>
+<label for="ssh-access-paths">Allowed executables, one absolute path per line</label><br>
+<textarea id="ssh-access-paths" name="commands" rows="5" cols="52" spellcheck="false" placeholder="/usr/bin/id"><?=htmlspecialchars(implode("\n",$policy['commands']),ENT_QUOTES)?></textarea><br>
+Each listed program can run as root with any arguments. A program that launches a shell or edits arbitrary files can give full root access.
+</p>
+<p id="ssh-access-help"></p>
+<?php if ($policy['mode'] !== 'off' && !is_file('/etc/sudoers.d/ssh-access')): ?>
+<p>The saved grant is inactive. Check the allowed paths and host sudo policy, then apply again.</p>
+<?php endif; ?>
+<button type="submit">Apply</button> <span role="status"></span>
+</form>
+<script>
+(() => {
+  const form = document.getElementById('ssh-access-sudo');
+  const mode = form.elements.mode;
+  const paths = form.elements.commands;
+  function showMode() {
+    const selected = mode.value === 'selected';
+    document.getElementById('ssh-access-commands').hidden = !selected;
+    paths.disabled = !selected;
+    paths.required = selected;
+    document.getElementById('ssh-access-help').textContent = {
+      off: 'SSH Access grants no sudo permissions. Existing host rules still apply.',
+      selected: 'The user authenticates with their own password.',
+      all: 'The user can run any command as root after authenticating with their own password.'
+    }[mode.value];
+  }
+  mode.addEventListener('change', showMode);
+  showMode();
+})();
+</script>
+<?php endif; ?>
+<script>
+document.querySelectorAll('#ssh-access-enroll, .ssh-access-remove-key, #ssh-access-sudo, #ssh-access-dotfiles').forEach(form => {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button');
+    const result = form.querySelector('[role="status"]');
+    button.disabled = true;
+    result.textContent = 'Saving…';
+    try {
+      const body = new FormData(form);
+      body.set('csrf_token', csrf_token);
+      const response = await fetch(form.action, {method: 'POST', body});
+      if (response.redirected || !response.headers.get('Content-Type')?.includes('application/json')) {
+        throw new Error('Reload the page and sign in as root.');
+      }
+      const data = await response.json();
+      if (!response.ok || !data.saved) throw new Error(data.error || 'Save failed');
+      window.location.reload();
+    } catch (error) {
+      result.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+});
+</script>

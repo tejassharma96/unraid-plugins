@@ -1,0 +1,572 @@
+#!/usr/bin/php
+<?php
+declare(strict_types=1);
+
+const SETTINGS = '/boot/config/plugins/ssh-access/enrollment.json';
+const KEY = '/etc/ssh-access/authorized_keys';
+const SSH = '/etc/ssh/sshd_config';
+const SAVED_SSH = '/boot/config/ssh/sshd_config';
+const PROFILE = '/etc/profile';
+const SUDO_FILE = '/etc/sudoers.d/ssh-access';
+const SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+const DOTFILE_BACKUP = '/boot/config/plugins/ssh-access/dotfiles.json';
+const DOTFILE_CRON = '/boot/config/plugins/ssh-access/dotfiles.cron';
+const DOTFILE_READY = '/run/ssh-access-dotfiles-ready';
+define('DOTFILE_HELPER',__FILE__ === '/usr/local/sbin/ssh-access' ? '/usr/local/lib/ssh-access/dotfile-io.php' : __DIR__.'/dotfile-io.php');
+require_once DOTFILE_HELPER;
+
+function need(bool $ok, string $message): void {
+    if (!$ok) throw new RuntimeException($message);
+}
+
+function readFileText(string $path): string {
+    $text = file_get_contents($path);
+    need($text !== false, "Cannot read $path");
+    return $text;
+}
+
+// No shell interpolation. Keep CLI discovery and diagnostics independent of the caller.
+function invoke(array $args, &$status = null, string $inputFile = '/dev/null'): string {
+    $process = proc_open($args, [0 => ['file', $inputFile, 'r'], 1 => ['pipe','w'], 2 => ['redirect',1]],
+        $pipes, '/', ['PATH' => SAFE_PATH, 'HOME' => '/root', 'LC_ALL' => 'C']);
+    need(is_resource($process), "Cannot execute {$args[0]}");
+    $out = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    $status = proc_close($process);
+    if (func_num_args() === 1) need($status === 0, implode(' ', $args).": ".trim($out));
+    return trim($out);
+}
+
+// Verify every directory in the lookup, including the target side of symlinks.
+function trusted(string $path, int $depth = 0): void {
+    need(str_starts_with($path, '/') && $depth < 32, "Unsupported path: $path");
+    if ($path === '/') return;
+    trusted(dirname($path), $depth);
+    if (is_link($path)) {
+        $target = readlink($path);
+        // Walk the target's components as written so even a directory before ".." is checked.
+        trusted(str_starts_with($target,'/') ? $target : dirname($path).'/'.$target, $depth+1);
+    } elseif (file_exists($path)) {
+        need(fileowner($path) === 0 && (fileperms($path) & 0022) === 0, "Must be root-owned and protected: $path");
+    }
+}
+
+function atomic(string $path, ?string $text, int $mode): void {
+    if ($text === null) {
+        if (file_exists($path)) need(unlink($path), "Cannot remove $path");
+        return;
+    }
+    $tmp = tempnam(dirname($path), '.ssh-access-');
+    need($tmp !== false && dirname($tmp) === dirname($path), "Cannot stage $path");
+    try {
+        need(file_put_contents($tmp, $text) === strlen($text) && chmod($tmp, $mode) && rename($tmp, $path), "Cannot replace $path");
+    } finally {
+        if (file_exists($tmp)) unlink($tmp);
+        clearstatcache();
+    }
+}
+
+function replaceFile(string $path, ?string $text, int $mode, array &$undo, ?string $expected = null): void {
+    need(!is_link($path), "Refusing to replace symlink $path");
+    $old = file_exists($path) ? readFileText($path) : null;
+    if (func_num_args() === 5) need($old === $expected, "$path changed during validation. Retry");
+    if ($old === $text) return;
+    $oldMode = $old === null ? $mode : fileperms($path) & 0777;
+    atomic($path, $text, $old === null ? $mode : $oldMode);
+    $undo[] = fn() => atomic($path, $old, $oldMode);
+}
+
+function entry(string $file, string $user): ?array {
+    foreach (file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $fields = explode(':', $line);
+        if ($fields[0] === $user) return $fields;
+    }
+    return null;
+}
+
+function publicKeys(string $text, string $tmp): array {
+    $keys = [];
+    foreach (explode("\n",$text) as $i=>$line) {
+        $line = trim($line," \t\r");
+        if ($line === '') continue;
+        $where = 'Invalid OpenSSH public key on line '.($i+1);
+        need(strlen($line) <= 16384 && preg_match('/\A(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[ \t]+([A-Za-z0-9+\/=]+)(?:[ \t]+([^\x00-\x1f\x7f]*))?\z/u',$line,$m) === 1,
+            "$where. Paste one .pub key per line without authorized_keys options");
+        $key = "$m[1] $m[2]";
+        atomic("$tmp/key",$key."\n",0600);
+        $result = invoke(['ssh-keygen','-E','sha256','-lf',"$tmp/key"],$status);
+        need($status === 0 && preg_match('~^\d+ (SHA256:[A-Za-z0-9+/]+) ~',$result,$id) === 1,$where);
+        $keys[$id[1]] ??= isset($m[3]) && $m[3] !== '' ? "$key $m[3]" : $key;
+    }
+    return $keys;
+}
+
+function block(string $user): string {
+    return "\n# BEGIN ssh-access\nMatch User $user\n    AllowUsers $user\n    AuthenticationMethods publickey\n".
+        "    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n".
+        "    AuthorizedKeysFile ".KEY."\n    AuthorizedKeysCommand none\n    TrustedUserCAKeys none\n# END ssh-access\n";
+}
+
+function withoutBlock(string $text, string $user, ?string $expected): string {
+    if (!str_contains($text, '# BEGIN ssh-access') && !str_contains($text, '# END ssh-access')) return $text;
+    need($expected !== null && substr_count($text, $expected) === 1 && substr_count($text, '# BEGIN ssh-access') === 1
+        && substr_count($text, '# END ssh-access') === 1, 'SSH configuration contains an edited or unowned ssh-access block');
+    [$before,$after] = explode($expected,$text,2);
+    // Directives appended by an administrator inherit our Match scope.
+    $tail = preg_replace('/^\s*(?:#.*)?$/m','',$after);
+    $scope = trim($tail) !== '' && !preg_match('/^Match[\s=]/i',ltrim($tail)) ? "\nMatch User $user\n" : '';
+    return $before.$scope.$after;
+}
+
+// sshd -T checks a single connection. Reject ambiguous address-dependent policy for
+// this account instead of extrapolating from a loopback probe to the operator's Mac.
+function inspectSSH(string $text, string $path, string $user, array $groups, int $depth = 0): void {
+    need($depth < 16, "Too many nested includes at $path");
+    $active = true;
+    foreach (explode("\n", $text) as $n => $line) {
+        $line = trim(explode('#', $line, 2)[0]);
+        if ($line === '') continue;
+        [$option, $value] = array_pad(preg_split('/[\s=]+/', $line, 2), 2, '');
+        $where = "$path:".($n+1)." ($line)";
+        need(ctype_alnum($option), "Unsupported SSH directive syntax at $where");
+        switch (strtolower($option)) {
+        case 'match':
+            need($depth === 0, "Cannot prove included Match scope at $where");
+            $args = preg_split('/\s+/', $value);
+            $simple = count($args) === 2 && preg_match('/^[a-zA-Z0-9_,.-]+$/D', $args[1]);
+            $matched = $simple ? explode(',', $args[1]) : [];
+            $unrelated = $simple && ((strcasecmp($args[0], 'User') === 0 && !in_array($user, $matched, true))
+                || (strcasecmp($args[0], 'Group') === 0 && !array_intersect($groups, $matched)));
+            need($unrelated, "Cannot safely extend matching or conditional SSH policy at $where");
+            $active = false;
+            break;
+        case 'include':
+            need($active && preg_match('~^[/a-zA-Z0-9_.*?/-]+$~D', $value), "Unsupported Include at $where");
+            $pattern = str_starts_with($value, '/') ? $value : "/etc/ssh/$value";
+            foreach (glob($pattern) ?: [] as $child) inspectSSH(readFileText($child), $child, $user, $groups, $depth+1);
+            break;
+        case 'allowusers':
+            if ($active) need($value === 'root' || (preg_match('/^[a-zA-Z0-9_ .-]+$/D',$value)
+                && in_array($user,preg_split('/\s+/', $value),true)), "Custom access list at $where");
+            break;
+        case 'denyusers': case 'allowgroups': case 'denygroups':
+            if (!$active) break;
+            need(preg_match('/^[a-zA-Z0-9_ .-]+$/D',$value) === 1, "Ambiguous access rule at $where");
+            $list = preg_split('/\s+/', $value);
+            $allowed = match (strtolower($option)) {
+                'denyusers' => !in_array($user,$list,true),
+                'allowgroups' => (bool)array_intersect($groups,$list),
+                'denygroups' => !array_intersect($groups,$list)
+            };
+            need($allowed, "Conflicting access rule at $where");
+        }
+    }
+}
+
+function effective(string $file, string $user, array $hostKey): array {
+    $out = invoke(array_merge(['/usr/sbin/sshd','-T','-f',$file,'-C',"user=$user,host=localhost,addr=127.0.0.1"],$hostKey));
+    $rules = [];
+    foreach (explode("\n",$out) as $line) {
+        [$k,$v] = array_pad(explode(' ',$line,2),2,'');
+        $rules[strtolower($k)][] = $v;
+    }
+    return $rules;
+}
+
+function sshCandidate(string $path, string $current, string $user, ?string $previousBlock, bool $remove, string $tmp, array $groups): string {
+    $base = withoutBlock($current, $user, $previousBlock);
+    $candidate = $remove ? $base : ($current === $base ? $base.block($user) : str_replace($previousBlock,block($user),$current));
+    if (!$remove) inspectSSH($base, $path, $user, $groups);
+    atomic("$tmp/base", $remove ? $current : $base, 0600);
+    atomic("$tmp/next", $candidate, 0600);
+    $hostKey = [];
+    if (!glob('/etc/ssh/ssh_host_*_key') && (parse_ini_file('/boot/config/ident.cfg',false,INI_SCANNER_RAW)['USE_SSH'] ?? 'no') !== 'yes') {
+        if (!file_exists("$tmp/host")) invoke(['ssh-keygen','-q','-t','ed25519','-N','','-f',"$tmp/host"]);
+        $hostKey = ['-h',"$tmp/host"];
+    }
+    invoke(array_merge(['/usr/sbin/sshd','-t','-f',"$tmp/next"],$hostKey));
+    $other = 'nobody';
+    foreach (file('/boot/config/passwd', FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+        $p = explode(':',$l);
+        if ($p[0] !== $user && (int)$p[2] >= 1000) { $other = $p[0]; break; }
+    }
+    foreach (['root', $other] as $name) {
+        need(effective("$tmp/next",$name,$hostKey) === effective("$tmp/base",$name,$hostKey), "Effective SSH policy changed for $name in $path");
+    }
+    $eff = effective("$tmp/next",$user,$hostKey);
+    if (!$remove) {
+        foreach (['allowusers'=>$user,'authenticationmethods'=>'publickey','pubkeyauthentication'=>'yes',
+            'passwordauthentication'=>'no','kbdinteractiveauthentication'=>'no','authorizedkeysfile'=>KEY,
+            'authorizedkeyscommand'=>'none','trustedusercakeys'=>'none','forcecommand'=>'none','permittty'=>'yes',
+            'chrootdirectory'=>'none','refuseconnection'=>'no'] as $k => $v) {
+            need(($eff[$k] ?? []) === [$v], "$path conflicts with $k $v for $user");
+        }
+    }
+    return $candidate;
+}
+
+function loginProfile(string $current, string $user, string $uid, bool $owned, bool $remove): string {
+    $marker = '# BEGIN ssh-access home';
+    $fix = "$marker\nif [ \"\$(/usr/bin/id -u)\" = '$uid' ]; then\n    export HOME='/home/$user'\nfi\n# END ssh-access home\n";
+    if (str_contains($current,$marker) || str_contains($current,'# END ssh-access home')) {
+        need($owned && substr_count($current,$fix) === 1, 'Edited or unowned ssh-access home block in '.PROFILE);
+        return $remove ? str_replace($fix,'',$current) : $current;
+    }
+    if ($remove) return $current;
+    $stock = "export HOME=/root\ncd \$HOME\n";
+    need(substr_count($current,$stock) === 1, 'Cannot locate the Unraid HOME override in '.PROFILE);
+    return str_replace($stock,"export HOME=/root\n".$fix."cd \$HOME\n",$current);
+}
+
+function reloadSSH(): void {
+    $pidfile = '/var/run/sshd.pid';
+    if (!is_file($pidfile)) {
+        invoke(['pgrep','-x','sshd'],$status);
+        need($status === 1, "Running SSH listener without the stock PID file $pidfile");
+        return;
+    }
+    $pid = trim(readFileText($pidfile));
+    need(ctype_digit($pid) && (int)$pid > 1 && realpath("/proc/$pid/exe") === '/usr/sbin/sshd', "Unexpected SSH listener in $pidfile");
+    invoke(['kill','-HUP',$pid]);
+}
+
+function accountFields(string $user, array $current, array $desired, array &$undo): void {
+    $args = $restore = [];
+    foreach ([5=>'-d',6=>'-s'] as $idx=>$flag) {
+        if ($current[$idx] === $desired[$idx]) continue;
+        array_push($args,$flag,$desired[$idx]);
+        array_push($restore,$flag,$current[$idx]);
+    }
+    if (!$args) return;
+    invoke(array_merge(['usermod'],$args,[$user]));
+    $undo[] = fn() => invoke(array_merge(['usermod'],$restore,[$user]));
+}
+
+function sudoPolicy(string $mode, array $commands): ?array {
+    need(in_array($mode,['off','selected','all'],true), 'Choose a sudo access mode');
+    if ($mode !== 'selected') {
+        need(!$commands, 'A command list is only valid for selected commands');
+        return $mode === 'off' ? null : ['mode'=>'all','commands'=>[]];
+    }
+    need((bool)$commands, 'Enter at least one absolute executable path');
+    foreach ($commands as $path) {
+        need(is_string($path) && preg_match('~^/(?:[a-zA-Z0-9_+.-]+/)*[a-zA-Z0-9_+.-]+$~D',$path)
+            && !preg_match('~/(?:\.|\.\.)(?:/|$)~',$path), 'Enter one absolute executable path per line, without arguments or wildcards');
+    }
+    return ['mode'=>'selected','commands'=>array_values(array_unique($commands))];
+}
+
+function sudoText(string $user, ?array $policy): ?string {
+    if ($policy === null) return null;
+    $commands = $policy['mode'] === 'all' ? 'ALL' : implode(', ', $policy['commands']);
+    return "# Managed by SSH Access\nDefaults:$user authenticate, !rootpw, !targetpw, !runaspw, verifypw=always, always_set_home, env_reset, env_keep=\"TERM\", env_check=\"TERM\", secure_path=\"".SAFE_PATH."\"\n".
+        "$user ALL=(root) PASSWD: NOSETENV: $commands\n";
+}
+
+function sudoChange(array $enrollment, ?array $policy, string $tmp): array {
+    $user = $enrollment['user'];
+    $previous = sudoText($user,$enrollment['sudo'] ?? null);
+    trusted(SUDO_FILE);
+    $live = is_file(SUDO_FILE) ? readFileText(SUDO_FILE) : null;
+    need($live === null || $live === $previous, 'An administrator modified '.SUDO_FILE.'. Resolve the conflict before applying changes.');
+    if ($policy === null) return [$live,null];
+    $account = entry('/etc/passwd',$user);
+    $shadow = entry('/etc/shadow',$user);
+    need($account && $account[2] === $enrollment['uid'] && $account[3] === '100' && (int)$account[2] >= 1000
+        && entry('/boot/config/smbpasswd',$user) !== null, 'The enrolled share account has changed');
+    need($shadow && str_starts_with($shadow[1],'$'), 'Set the enrolled user’s password in Unraid Users before enabling sudo');
+    foreach ($policy['commands'] as $path) {
+        trusted($path);
+        need(is_file($path) && is_executable($path), "Missing or non-executable file: $path");
+    }
+    $rule = sudoText($user,$policy);
+    // Evaluate the host's complete include graph without exposing the staged rule to users.
+    invoke(['cp','-a','/etc/sudoers.d',"$tmp/sudoers.d"]);
+    $staged = "$tmp/sudoers.d/ssh-access";
+    atomic($staged,null,0440);
+    $ns = ['unshare','--mount','--propagation','private','sh','-ec',
+        'mount --bind "$1" /etc/sudoers.d; shift; exec "$@"','ssh-access',"$tmp/sudoers.d"];
+    invoke(array_merge($ns,['visudo','-c']));
+    $listing = invoke(array_merge($ns,['sudo','-l','-U',$user]),$status);
+    need(str_starts_with($listing,"User $user is not allowed to run sudo on "), "Existing sudo permissions or unexpected sudo policy: $listing");
+    atomic($staged,$rule,0440);
+    invoke(array_merge($ns,['visudo','-c']));
+    foreach ($policy['mode'] === 'all' ? ['/usr/bin/id'] : $policy['commands'] as $exe) {
+        invoke(array_merge($ns,['sudo','-l','-U',$user,$exe]));
+    }
+    // Validate authentication without executing any command from the allowlist.
+    $result = invoke(array_merge($ns,['runuser','-u',$user,'--','sudo','-knv']),$status);
+    need($status !== 0 && str_contains($result,'a password is required'), 'Host sudo policy did not require a password');
+    return [$live,$rule];
+}
+
+function setSudo(array $s, ?array $policy, string $tmp, array &$undo, ?string $previousSettings = null): void {
+    if (!isset($s['sudo']) && $policy === null) return;
+    [$live,$rule] = sudoChange($s,$policy,$tmp);
+    if ($previousSettings !== null) {
+        // Retire the old grant first. An interrupted save can only leave sudo off
+        // or running the recorded policy, including when narrowing full access.
+        if ($live !== null && $live !== $rule) {
+            replaceFile(SUDO_FILE,null,0440,$undo,$live);
+            $live = null;
+        }
+        if ($policy === null) unset($s['sudo']);
+        else $s['sudo'] = $policy;
+        replaceFile(SETTINGS,json_encode($s, JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT)."\n",0600,$undo,$previousSettings);
+    }
+    replaceFile(SUDO_FILE,$rule,0440,$undo,$live);
+}
+
+function dotfileNames(array $names): array {
+    $names = array_values(array_unique($names));
+    need(count($names) <= 32,'Select up to 32 dotfiles');
+    foreach ($names as $name) need(dotfileName($name),'Enter a dotfile name from the home directory, such as .bashrc');
+    return $names;
+}
+
+function transferDotfiles(array $s, string $action, string $tmp, array &$undo): void {
+    $names = dotfileNames($s['dotfiles'] ?? []);
+    trusted(DOTFILE_BACKUP);
+    if (!$names) {
+        replaceFile(DOTFILE_BACKUP,null,0600,$undo);
+        return;
+    }
+    $user = $s['user'];
+    $account = entry('/etc/passwd',$user);
+    need($account && $account[2] === $s['uid'] && $account[3] === '100' && (int)$account[2] >= 1000 &&
+        (int)$account[2] < 65534 && entry('/boot/config/smbpasswd',$user), 'The enrolled share account has changed');
+    $files = array_fill_keys($names,null);
+    if (is_file(DOTFILE_BACKUP)) {
+        $backup = json_decode(readFileText(DOTFILE_BACKUP),true,512,JSON_THROW_ON_ERROR);
+        need($backup['user'] === $user && $backup['uid'] === $s['uid'],'The dotfile backup belongs to a different enrollment');
+        $files = array_replace($files,array_intersect_key($backup['files'],$files));
+    }
+    $input = $action === 'restore' ? $files : array_fill_keys($names,null);
+    atomic("$tmp/dotfiles",json_encode($input,JSON_THROW_ON_ERROR),0600);
+    $output = invoke(['runuser','-u',$user,'--','timeout','10','/usr/bin/php',DOTFILE_HELPER,$action,"/home/$user",$s['uid']],$status,"$tmp/dotfiles");
+    need($status === 0,'Dotfile '.$action.' failed: '.substr($output,0,256));
+    if ($action === 'capture') {
+        foreach (json_decode($output,true,512,JSON_THROW_ON_ERROR) as $name=>$copy) {
+            // Keep the last good copy if an editor has the file in transition or it cannot be read.
+            if ($copy !== false) $files[$name] = $copy;
+        }
+        $backup = ['user'=>$user,'uid'=>$s['uid'],'files'=>$files];
+        replaceFile(DOTFILE_BACKUP,json_encode($backup,JSON_THROW_ON_ERROR),0600,$undo);
+    }
+}
+
+function dotfileSchedule(bool $enabled, array &$undo): void {
+    $job = $enabled ? "* * * * * /usr/local/sbin/ssh-access sync-dotfiles\n" : null;
+    trusted(DOTFILE_CRON);
+    $changed = (is_file(DOTFILE_CRON) ? readFileText(DOTFILE_CRON) : null) !== $job;
+    if ($changed) {
+        $undo[] = fn() => invoke(['/bin/bash','/usr/local/sbin/update_cron']);
+        replaceFile(DOTFILE_CRON,$job,0600,$undo);
+        invoke(['/bin/bash','/usr/local/sbin/update_cron']);
+    }
+}
+
+function runPlugin(array $argv, string $tmp, array &$undo): void {
+    $cmd = $argv[1] ?? '';
+    $keyActions = ['save-enrollment'=>'enroll','save-add-keys'=>'add-keys','save-remove-key'=>'remove-key'];
+    if (isset($keyActions[$cmd])) {
+        trusted(SETTINGS);
+        $original = is_file(SETTINGS) ? readFileText(SETTINGS) : '';
+        need(count($argv) === 4 && hash_equals(hash('sha256',$original),$argv[2]),
+            'Settings changed. Reload the page and try again.');
+        $cmd = $keyActions[$cmd];
+        $argv = [$argv[0],$cmd,$argv[3]];
+        if ($cmd !== 'remove-key') $argv[] = 'php://stdin';
+    }
+    if ($cmd === 'sync-dotfiles') {
+        if (!is_file(DOTFILE_READY) || !is_file(SETTINGS)) return;
+        trusted(SETTINGS);
+        $s = json_decode(readFileText(SETTINGS),true,512,JSON_THROW_ON_ERROR);
+        if (!empty($s['dotfiles'])) transferDotfiles($s,'capture',$tmp,$undo);
+        return;
+    }
+    if ($cmd === 'save-sudo' || $cmd === 'save-dotfiles') {
+        trusted(SETTINGS);
+        need(count($argv) >= 3 && is_file(SETTINGS), 'Enroll a share user before saving settings');
+        $original = readFileText(SETTINGS);
+        need(hash_equals(hash('sha256',$original),$argv[2]), 'Settings changed. Reload the page and try again.');
+        $s = json_decode($original,true,512,JSON_THROW_ON_ERROR);
+        if ($cmd === 'save-sudo') {
+            $policy = sudoPolicy($argv[3] ?? '',array_slice($argv,4));
+            setSudo($s,$policy,$tmp,$undo,$original);
+        } else {
+            $s['dotfiles'] = dotfileNames(array_slice($argv,3));
+            if ($s['dotfiles'] && !is_file(DOTFILE_READY)) transferDotfiles($s,'restore',$tmp,$undo);
+            transferDotfiles($s,'capture',$tmp,$undo);
+            replaceFile(SETTINGS,json_encode($s,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT)."\n",0600,$undo,$original);
+            dotfileSchedule((bool)$s['dotfiles'],$undo);
+            replaceFile(DOTFILE_READY,$s['dotfiles'] ? "ready\n" : null,0600,$undo);
+        }
+        return;
+    }
+    $acceptKeys = in_array($cmd,['enroll','add-keys'],true);
+    $argc = ['enroll'=>4,'add-keys'=>4,'remove-key'=>3,'apply'=>2,'revoke'=>2];
+    need(count($argv) === ($argc[$cmd] ?? 0),
+        'Usage: ssh-access enroll USER PUBLIC_KEY_FILE | add-keys USER PUBLIC_KEY_FILE | remove-key SHA256:FINGERPRINT | apply | revoke');
+    $remove = $cmd === 'revoke';
+    if (!$remove) need(preg_match('/^version="7\.4\.\d+"$/m',readFileText('/etc/unraid-version')) === 1, 'Requires Unraid 7.4.x stable');
+    trusted(SETTINGS);
+    $s = is_file(SETTINGS) ? json_decode(readFileText(SETTINGS),true,512,JSON_THROW_ON_ERROR) : null;
+    if (!$s && !$acceptKeys) {
+        need($cmd !== 'remove-key','No enrolled user');
+        return;
+    }
+    $user = $acceptKeys ? $argv[2] : $s['user'];
+    need(preg_match('/^[a-z_][a-z0-9_-]{0,31}$/D',$user) === 1 && (!$s || $s['user'] === $user), 'Invalid username or another user is enrolled');
+    $acct = entry('/etc/passwd',$user);
+    $saved = entry('/boot/config/passwd',$user);
+    $same = $acct && (!$s || $acct[2] === $s['uid']);
+    $home = "/home/$user";
+    $groups = [];
+    if (!$remove) {
+        need($same && $saved && $saved[2] === $acct[2] && $acct[3] === '100' && (int)$acct[2] >= 1000 &&
+            (int)$acct[2] < 65534 && entry('/boot/config/smbpasswd',$user) !== null, 'Expected the existing Unraid share account and recorded UID');
+        $groups = explode(' ', invoke(['id','-Gn',$user]));
+        $keys = $s && $cmd !== 'enroll' ? publicKeys($s['key'],$tmp) : [];
+        if ($acceptKeys) {
+            $newKeys = publicKeys(readFileText($argv[3]),$tmp);
+            need((bool)$newKeys,'Paste at least one SSH public key');
+            $keys += $newKeys;
+        } elseif ($cmd === 'remove-key') {
+            need(isset($keys[$argv[2]]),'That key is no longer authorized');
+            unset($keys[$argv[2]]);
+        }
+        $key = $keys ? implode("\n",$keys)."\n" : '';
+        if ($s && in_array($cmd,['add-keys','remove-key'],true) && is_file(KEY)) {
+            // sshd reads authorized_keys at each login. Key-only edits need no service reload.
+            trusted(KEY);
+            replaceFile(KEY,$key,0644,$undo,$s['key']);
+            $s['key'] = $key;
+            replaceFile(SETTINGS,json_encode($s,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT)."\n",0600,$undo);
+            return;
+        }
+    }
+    $owned = $s !== null;
+    $next = $s ?? ['user'=>$user,'uid'=>$acct[2],'home'=>$acct[5],'shell'=>$acct[6],
+        'flashHome'=>$saved[5],'flashShell'=>$saved[6]];
+    if (!$remove) {
+        $next['key'] = $key;
+        $next['sshBlock'] = block($user);
+        need(in_array($acct[5],[$next['home'],$home,'/'],true) && in_array($acct[6],[$next['shell'],'/bin/bash','/bin/false'],true),
+            'Account home or shell was edited. Revoke before enrolling again');
+        trusted('/home');
+        need(!is_link($home) && (!file_exists($home) || (is_dir($home) && (string)fileowner($home) === $acct[2])), "Unexpected owner or type for $home");
+    }
+    $configs = $previous = [];
+    trusted(PROFILE);
+    $previousProfile = readFileText(PROFILE);
+    $newProfile = loginProfile($previousProfile,$user,$next['uid'],$owned,$remove);
+    atomic("$tmp/profile",$newProfile,0600);
+    invoke(['/bin/bash','-n',"$tmp/profile"]);
+    foreach ([SSH,SAVED_SSH] as $path) {
+        if ($path === SAVED_SSH && !file_exists($path)) continue;
+        trusted($path);
+        $previous[$path] = readFileText($path);
+        $configs[$path] = sshCandidate($path,$previous[$path],$user,$owned ? ($s['sshBlock'] ?? block($user)) : null,$remove,$tmp,$groups);
+    }
+    if (!$remove) {
+        foreach ([dirname(KEY)=>0755,dirname(SETTINGS)=>0700] as $dir=>$mode) {
+            trusted($dir);
+            if (!is_dir($dir)) {
+                need(mkdir($dir,$mode), "Cannot create $dir");
+                $undo[] = fn() => rmdir($dir);
+            }
+        }
+        if (!is_dir($home)) {
+            invoke(['install','-d','-m','0700','-o',$user,'-g',$acct[3],$home]);
+            $undo[] = fn() => rmdir($home);
+        }
+        invoke(['runuser','-u',$user,'--','test','-x',$home]);
+        if (!empty($next['dotfiles']) && !is_file(DOTFILE_READY)) {
+            try {
+                transferDotfiles($next,'restore',$tmp,$undo);
+                replaceFile(DOTFILE_READY,"ready\n",0600,$undo);
+            } catch (Throwable $error) {
+                // Leave backups intact and permit login so the administrator can recover the files.
+                fwrite(STDERR,"Dotfile restore pending: {$error->getMessage()}\n");
+            }
+        }
+        trusted(KEY);
+        need(!is_file(KEY) || ($owned && readFileText(KEY) === $s['key']), 'Unowned or edited '.KEY);
+        replaceFile(KEY,$key,0644,$undo);
+        invoke(['runuser','-u',$user,'--','test','-r',KEY]);
+        replaceFile(SETTINGS,json_encode($next, JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT)."\n",0600,$undo);
+    }
+    if ($remove) setSudo($s,null,$tmp,$undo);
+    if ($remove && $same) {
+        // Restore fields independently so an administrator's later edit survives.
+        $desired = $acct;
+        if ($acct[5] === $home) $desired[5] = $s['home'];
+        if ($acct[6] === '/bin/bash') $desired[6] = $s['shell'];
+        accountFields($user,$acct,$desired,$undo);
+        if ($saved && $saved[2] === $s['uid']) {
+            $original = $saved;
+            if ($saved[5] === $home) $saved[5] = $s['flashHome'];
+            if ($saved[6] === '/bin/bash') $saved[6] = $s['flashShell'];
+            if ($saved !== $original) replaceFile('/boot/config/passwd', str_replace(implode(':',$original)."\n",implode(':',$saved)."\n",readFileText('/boot/config/passwd')),0600,$undo);
+        }
+    }
+    replaceFile(PROFILE,$newProfile,0644,$undo,$previousProfile);
+    $reload = $previous[SSH] !== $configs[SSH];
+    foreach ($configs as $p=>$text) replaceFile($p,$text,0600,$undo,$previous[$p]);
+    if ($reload) reloadSSH();
+    if ($remove) {
+        if (is_file(KEY) && readFileText(KEY) === $s['key']) replaceFile(KEY,null,0644,$undo);
+    } else {
+        $desired = $acct;
+        $desired[5] = $home;
+        $desired[6] = '/bin/bash';
+        accountFields($user,$acct,$desired,$undo);
+    }
+    if ($remove) {
+        dotfileSchedule(false,$undo);
+        replaceFile(DOTFILE_READY,null,0600,$undo);
+        replaceFile(DOTFILE_BACKUP,null,0600,$undo);
+        replaceFile(SETTINGS,null,0600,$undo);
+    }
+    if (!$remove && isset($next['sudo'])) {
+        try {
+            $policy = sudoPolicy($next['sudo']['mode'],$next['sudo']['commands']);
+            setSudo($next,$policy,$tmp,$undo);
+        } catch (Throwable $error) {
+            // Keep SSH available if an optional executable disappeared at boot.
+            fwrite(STDERR,"SSH is enrolled. Sudo validation failed: {$error->getMessage()}\n");
+            try {
+                setSudo($next,null,$tmp,$undo);
+            } catch (Throwable $conflict) {
+                fwrite(STDERR,"Inspect the existing sudo rule: {$conflict->getMessage()}\n");
+            }
+        }
+    }
+    echo $remove ? "Revoked $user\n" : "Enrolled $user (UID {$acct[2]})\n";
+}
+
+if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
+    $undo = [];
+    $tmp = null;
+    try {
+        need(posix_geteuid() === 0,'Run from the Unraid root console');
+        $lock = fopen('/run/ssh-access.lock','c');
+        need($lock && flock($lock,LOCK_EX),'Cannot lock ssh-access');
+        $tmp = invoke(['mktemp','-d','/run/ssh-access.XXXXXXXX']);
+        runPlugin($argv,$tmp,$undo);
+        $rc = 0;
+    } catch (Throwable $e) {
+        fwrite(STDERR, "ssh-access: {$e->getMessage()}\n");
+        foreach (array_reverse($undo) as $restore) {
+            try { $restore(); } catch (Throwable $err) { fwrite(STDERR,"Rollback: {$err->getMessage()}\n"); }
+        }
+        if ($undo && in_array($argv[1] ?? '', ['apply','revoke','enroll','add-keys','remove-key','save-enrollment','save-add-keys','save-remove-key'],true)) {
+            try { reloadSSH(); } catch (Throwable $err) { fwrite(STDERR,"Reload: {$err->getMessage()}\n"); }
+        }
+        $rc = 1;
+    } finally {
+        if ($tmp) invoke(['rm','-rf','--',$tmp]);
+    }
+    exit($rc);
+}

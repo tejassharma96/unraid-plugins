@@ -1,0 +1,62 @@
+name: Release SSH Access
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: ssh-access-releases
+  queue: max
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set release version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The original run date and number stay the same on a retry.
+          day=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq '.created_at[:10]')
+          printf 'VERSION=%s.%08d\n' "${day//-/.}" "$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+
+      - name: Build and test
+        run: |
+          python3 build.py --version "$VERSION"
+          python3 tests/test_package.py
+          php -l src/ssh-access
+          php -l src/save.php
+          php -l src/SSHAccess.page
+          php tests/policy.php
+
+      - name: Publish install asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              echo "$tag has already been published."
+              exit 0
+            fi
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "SSH Access $VERSION" --generate-notes
+          fi
+          gh release upload "$tag" dist/ssh-access.plg --clobber
+
+          # Retrying an older run must not redirect the plugin's update URL backwards.
+          latest=$(gh repo view "$GH_REPO" --json latestRelease --jq '.latestRelease.tagName // ""')
+          promote=true
+          if [[ "$latest" > "$tag" ]]; then promote=false; fi
+          gh release edit "$tag" --draft=false --latest="$promote"
